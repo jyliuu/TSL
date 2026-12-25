@@ -32,6 +32,7 @@ pub struct SplitEvent {
     pub err_before: Option<f64>,
     pub err_after: Option<f64>,
     pub n_cells_after: usize,
+    /// The rows of the affected intervals; empty unless residual updates are recorded.
     pub residual_updates: Vec<Update>,
 }
 

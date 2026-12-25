@@ -261,19 +261,25 @@ pub fn create_simple_split_event(
 
     // Create residual updates for affected samples
     let mut residual_updates = Vec::new();
-    let (start, end) = match action {
-        FittingAction::ApplyMerge { merge } => state.interval_range(col, merge.interval_idx),
-        _ => {
-            let (start, _, end) = state.interval_range_left_and_right(col, interval_idx);
-            (start, end)
+    if state
+        .logging_state
+        .as_ref()
+        .is_some_and(|logging| logging.record_residual_updates)
+    {
+        let (start, end) = match action {
+            FittingAction::ApplyMerge { merge } => state.interval_range(col, merge.interval_idx),
+            _ => {
+                let (start, _, end) = state.interval_range_left_and_right(col, interval_idx);
+                (start, end)
+            }
+        };
+        for &sample_id in &state.precomputed_statistics.sorted_indices[col][start..end] {
+            residual_updates.push(Update {
+                sample_id: sample_id as u32,
+                residual: state.residuals[sample_id] as f32,
+                y_hat: Some(state.y_hat[sample_id] as f32),
+            });
         }
-    };
-    for &sample_id in &state.precomputed_statistics.sorted_indices[col][start..end] {
-        residual_updates.push(Update {
-            sample_id: sample_id as u32,
-            residual: state.residuals[sample_id] as f32,
-            y_hat: Some(state.y_hat[sample_id] as f32),
-        });
     }
 
     SplitEvent {
@@ -492,6 +498,8 @@ pub struct LoggingState {
     /// When Some, events are sent immediately through channel
     /// When None, events are buffered in `events` for later wrapping
     pub event_sender: Option<Sender<LoggingMessage>>,
+    /// Whether split events carry the residual and prediction of every row they touch
+    pub record_residual_updates: bool,
 }
 
 impl Default for LoggingState {
@@ -506,15 +514,15 @@ impl LoggingState {
             events: Vec::new(),
             f_component_stats: Vec::new(),
             event_sender: None,
+            record_residual_updates: crate::logging::records_residual_updates(),
         }
     }
 
     /// Create with event sender (for parallel contexts)
     pub fn with_event_sender(sender: Sender<LoggingMessage>) -> Self {
         Self {
-            events: Vec::new(),
-            f_component_stats: Vec::new(),
             event_sender: Some(sender),
+            ..Self::new()
         }
     }
 }
@@ -606,7 +614,7 @@ pub fn log_final_component_states(
 
 #[cfg(test)]
 mod tests {
-    use super::create_simple_split_event;
+    use super::{create_simple_split_event, LoggingState};
     use crate::grid_tensor::{
         action::FittingAction, splitting::MergeCandidate, state::FittingState,
     };
@@ -630,6 +638,10 @@ mod tests {
             state.boundaries[0] = post_merge_boundaries;
             state.backbone_values[0] = vec![1.0; state.boundaries[0].len() + 1];
             state.tilt_values[0] = vec![0.0; state.boundaries[0].len() + 1];
+            state.logging_state = Some(LoggingState {
+                record_residual_updates: true,
+                ..LoggingState::new()
+            });
 
             let action = FittingAction::ApplyMerge {
                 merge: MergeCandidate {

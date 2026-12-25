@@ -59,7 +59,8 @@ pub fn log_combination_choice(
 pub use context::{current_epoch, current_tree_id, with_epoch, with_tree_id};
 pub use evo::{create_logger, EvoLogger, NoopLogger};
 pub use manager::{
-    clear_event_sender, drain_logging_events, is_logging_enabled, set_event_sender, try_send_event,
+    clear_event_sender, drain_logging_events, is_logging_enabled, records_residual_updates,
+    set_event_sender, set_record_residual_updates, try_send_event,
 };
 pub use simple::init_logging;
 #[cfg(feature = "evo-logging")]

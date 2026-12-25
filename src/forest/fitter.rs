@@ -42,6 +42,7 @@ fn setup_logging(
                 record_residual_updates: false,
                 pack_updates_as_blob: false,
             };
+            crate::logging::set_record_residual_updates(config.record_residual_updates);
             let boxed = create_logger(Some(config));
             let logger_rc = std::rc::Rc::new(std::cell::RefCell::new(boxed));
 
@@ -116,15 +117,15 @@ fn log_combined_grid_snapshot(
     }
 }
 
-/// Flush events to database if logging was set up
-fn flush_logger(logger: &Logger) {
-    #[cfg(feature = "evo-logging")]
-    if let Some(ref logger_rc) = logger {
-        if let Err(e) = logger_rc.borrow_mut().flush() {
-            log::warn!("Failed to flush events to database: {}", e);
-        } else {
-            log::info!("Successfully saved split events to database");
-        }
+/// Write the events sent so far to the database. Events of a failed write stay with the
+/// logger and are part of the next one.
+#[cfg(feature = "evo-logging")]
+fn save_logging_events(event_channel: &crate::logging::EventChannel) {
+    crate::logging::drain_logging_events(event_channel);
+    if let Err(e) = event_channel.1.borrow_mut().flush() {
+        log::warn!("Failed to flush events to database: {}", e);
+    } else {
+        log::info!("Successfully saved split events to database");
     }
 }
 
@@ -373,6 +374,12 @@ where
                 let logger_for_callback = None;
                 on_epoch_end(i, &stage_predictor, &stage_predictors, &logger_for_callback);
 
+                // Writing stage by stage keeps at most one stage's events in memory.
+                #[cfg(feature = "evo-logging")]
+                if let Some(ref event_channel) = event_channel {
+                    save_logging_events(event_channel);
+                }
+
                 log::info!("Epoch {}, error: {:?}", i, err);
                 stage_predictors.push(stage_predictor);
             }
@@ -406,12 +413,10 @@ where
         y_hat: -y_new + y,
     };
 
-    // Drain all events and flush to database if logging was set up
     #[cfg(feature = "evo-logging")]
     if let Some(ref event_channel) = event_channel {
-        crate::logging::drain_logging_events(event_channel);
         crate::logging::clear_event_sender();
-        flush_logger(&Some(event_channel.1.clone()));
+        save_logging_events(event_channel);
     }
 
     (fit_result, TSL::new(stage_predictors))

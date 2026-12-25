@@ -1,11 +1,15 @@
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 use crate::logging::types::LoggingMessage;
 
 use once_cell::sync::Lazy;
 
 // Global unified event sender for all logging (main thread and worker threads).
-// The receiver lives on the training thread and drains events before flush.
+// The receiver lives on the training thread, which drains and writes the events of a stage
+// when the stage is done.
 // Use an unbounded channel to avoid dropping events under load.
 static EVENT_SENDER: Lazy<Mutex<Option<std::sync::mpsc::Sender<LoggingMessage>>>> =
     Lazy::new(|| Mutex::new(None));
@@ -13,6 +17,21 @@ static EVENT_SENDER: Lazy<Mutex<Option<std::sync::mpsc::Sender<LoggingMessage>>>
 pub fn set_event_sender(sender: std::sync::mpsc::Sender<LoggingMessage>) {
     let mut guard = EVENT_SENDER.lock().expect("lock poisoned");
     *guard = Some(sender);
+}
+
+// Whether split events carry a copy of every row they touch.
+static RECORD_RESIDUAL_UPDATES: AtomicBool = AtomicBool::new(false);
+
+/// Let split events carry the residual and prediction of every row they touch.
+///
+/// Each split then holds up to one entry per training row until it is written, so this is
+/// for loggers that store them.
+pub fn set_record_residual_updates(record: bool) {
+    RECORD_RESIDUAL_UPDATES.store(record, Ordering::Relaxed);
+}
+
+pub fn records_residual_updates() -> bool {
+    RECORD_RESIDUAL_UPDATES.load(Ordering::Relaxed)
 }
 
 pub fn clear_event_sender() {
