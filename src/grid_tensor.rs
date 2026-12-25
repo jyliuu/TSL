@@ -12,6 +12,7 @@ pub mod params;
 pub(crate) mod prepared_input;
 pub mod reducer;
 pub mod refinement;
+pub(crate) mod sampled_fit;
 pub mod splitting;
 pub mod state;
 pub mod two_tensor_solver;

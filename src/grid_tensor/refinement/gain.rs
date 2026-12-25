@@ -7,7 +7,7 @@ use crate::grid_tensor::two_tensor_solver::{
     backbone_log_penalty, SolverParams, MAX_BACKBONE, MAX_TILT, MIN_BACKBONE,
 };
 
-pub(super) struct SplitEvaluator {
+pub(in crate::grid_tensor) struct SplitEvaluator {
     alpha: f64,
     v_min: f64,
     v_max: f64,
@@ -17,7 +17,7 @@ pub(super) struct SplitEvaluator {
 }
 
 impl SplitEvaluator {
-    pub(super) fn new(strategy: &RefinementStrategy, is_stage1: bool) -> Self {
+    pub(in crate::grid_tensor) fn new(strategy: &RefinementStrategy, is_stage1: bool) -> Self {
         let (v_min, v_max) = strategy.multiplier_bounds();
         Self {
             alpha: strategy.alpha(),
@@ -55,7 +55,7 @@ impl SplitEvaluator {
 
     /// Update `(u_+, u_-)` and penalized gain of refitting one side from its solver statistics.
     #[inline]
-    pub(super) fn evaluate_side(&self, side: PrefixStats) -> ((f64, f64), f64) {
+    pub(in crate::grid_tensor) fn evaluate_side(&self, side: PrefixStats) -> ((f64, f64), f64) {
         if self.is_stage1 {
             let u = self.backbone_multiplier(side.t1, side.s11) - 1.0;
             (

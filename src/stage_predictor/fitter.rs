@@ -2,9 +2,11 @@ use ndarray::{ArrayView1, ArrayView2};
 use rand::{Rng, SeedableRng};
 
 use crate::{
-    grid_tensor::{self, fit, state::FittingState, GridTensor, GridTensorParams},
+    grid_tensor::{self, fit, sampled_fit, state::FittingState, GridTensor, GridTensorParams},
     logging::{self},
-    stage_predictor::aggregate_bagged::aggregate_bagged_two_tensor,
+    stage_predictor::aggregate_bagged::{
+        aggregate_bagged_two_tensor, aggregate_bagged_with_counts,
+    },
     FitResult,
 };
 
@@ -29,6 +31,12 @@ fn fit_grid_tensor_with_context<'a>(
 ) -> (Option<FitResult>, GridTensor) {
     logging::with_tree_id(tree_id, || {
         let mut thread_rng = rand::rngs::StdRng::seed_from_u64(seed);
+        if let Some(prepared) =
+            prepared.filter(|_| !fit_results && sampled_fit::supports(tg_params))
+        {
+            let grid = sampled_fit::fit(prepared, y, sample_weight, tg_params, &mut thread_rng);
+            return (None, grid);
+        }
         let state = match initial_state {
             Some(initial_state) => initial_state.clone(),
             None => fit::initialize_weighted_state(x, y, sample_weight, tg_params, prepared),
@@ -58,7 +66,7 @@ pub fn fit_ensemble<R: Rng + ?Sized>(
     hyperparameters: &StagePredictorParams,
     rng: &mut R,
 ) -> (FitResult, StagePredictor) {
-    fit_ensemble_with_input(x.view(), y.view(), None, hyperparameters, rng, None)
+    fit_and_evaluate(x.view(), y.view(), None, hyperparameters, rng)
 }
 
 /// Fit one stage to the weighted squared error `Σᵢ sᵢ (yᵢ − f(xᵢ))²`.
@@ -69,30 +77,49 @@ pub fn fit_ensemble_weighted<R: Rng + ?Sized>(
     hyperparameters: &StagePredictorParams,
     rng: &mut R,
 ) -> (FitResult, StagePredictor) {
-    fit_ensemble_with_input(
+    fit_and_evaluate(
         x.view(),
         y.view(),
         Some(sample_weight.view()),
         hyperparameters,
         rng,
-        None,
     )
 }
 
-pub(crate) fn fit_ensemble_with_input<'a, R: Rng + ?Sized>(
+fn fit_and_evaluate<'a, R: Rng + ?Sized>(
+    x: ArrayView2<'a, f64>,
+    y: ArrayView1<'a, f64>,
+    sample_weight: Option<ArrayView1<'a, f64>>,
+    hyperparameters: &StagePredictorParams,
+    rng: &mut R,
+) -> (FitResult, StagePredictor) {
+    let stage = fit_stage(x, y, sample_weight, hyperparameters, rng, None);
+    (evaluate_stage(x, y, sample_weight, &stage), stage)
+}
+
+/// Fit one stage. Its training error is evaluated only when logging reports it.
+pub(crate) fn fit_stage<'a, R: Rng + ?Sized>(
     x: ArrayView2<'a, f64>,
     y: ArrayView1<'a, f64>,
     sample_weight: Option<ArrayView1<'a, f64>>,
     hyperparameters: &StagePredictorParams,
     rng: &mut R,
     prepared: Option<&grid_tensor::prepared_input::PreparedInput<'_>>,
-) -> (FitResult, StagePredictor) {
+) -> StagePredictor {
     let grid_tensors =
         fit_grid_bag_with_input(x, y, sample_weight, hyperparameters, rng, prepared, false)
             .into_iter()
             .map(|(_, grid)| grid)
             .collect();
-    combine_fitted_grids(x, y, sample_weight, hyperparameters, grid_tensors)
+    let columns = prepared
+        .filter(|_| sampled_fit::supports(&hyperparameters.tg_params))
+        .map(|prepared| prepared.binned_columns());
+    let stage = combine_fitted_grids(x, columns, hyperparameters, grid_tensors);
+    if logging::is_logging_enabled() {
+        let fit = evaluate_stage(x, y, sample_weight, &stage);
+        logging::log_grid_error_combined(fit.err, logging::GridErrorVariant::Train);
+    }
+    stage
 }
 
 /// Fit the ordered bag and retain each grid's normalized training predictions.
@@ -150,7 +177,10 @@ fn fit_grid_bag_with_input<'a, R: Rng + ?Sized>(
             }
         };
     }
-    let initial_state = if *n_trees > 1 && !logging::is_logging_enabled() {
+    let sampled = prepared.is_some() && !fit_results && sampled_fit::supports(tg_params);
+    let consensus_bag = *consensus > 0.0 && *n_trees > 1;
+    let share_state = *n_trees > 1 && !logging::is_logging_enabled();
+    let initial_state = if share_state && (consensus_bag || !sampled) {
         Some(grid_tensor::fit::initialize_weighted_state(
             x,
             y,
@@ -162,7 +192,7 @@ fn fit_grid_bag_with_input<'a, R: Rng + ?Sized>(
         None
     };
 
-    if *consensus > 0.0 && *n_trees > 1 {
+    if consensus_bag {
         return super::consensus::fit_consensus_bag(
             x,
             y,
@@ -185,7 +215,7 @@ fn fit_grid_bag_with_input<'a, R: Rng + ?Sized>(
             sample_weight,
             tg_params,
             initial_state.as_ref(),
-            None,
+            prepared,
             fit_results,
         )
     };
@@ -278,13 +308,14 @@ fn bootstrap_weights(
     weights
 }
 
+/// Aggregate the bag into its stage; `columns` holds the bins of `x` when every grid splits
+/// at their edges.
 fn combine_fitted_grids(
     x: ArrayView2<f64>,
-    y: ArrayView1<f64>,
-    sample_weight: Option<ArrayView1<f64>>,
+    columns: Option<&sampled_fit::BinnedColumns>,
     hyperparameters: &StagePredictorParams,
     grid_tensors: Vec<GridTensor>,
-) -> (FitResult, StagePredictor) {
+) -> StagePredictor {
     let StagePredictorParams {
         similarity_threshold,
         aggregation_method,
@@ -298,17 +329,31 @@ fn combine_fitted_grids(
         trim_percentage
     );
 
-    let primary_grid_tensor = aggregate_bagged_two_tensor(&grid_tensors, x.view(), trim_percentage);
+    let primary_grid_tensor = match columns {
+        Some(columns) => {
+            aggregate_bagged_with_counts(&grid_tensors, trim_percentage, |axis, splits| {
+                columns.observation_counts(axis, splits)
+            })
+        }
+        None => aggregate_bagged_two_tensor(&grid_tensors, x.view(), trim_percentage),
+    };
 
     let candidate_indices: Vec<usize> = (0..grid_tensors.len()).collect();
 
-    let tgf = StagePredictor::new_ensemble(
+    StagePredictor::new_ensemble(
         grid_tensors,
         primary_grid_tensor,
         candidate_indices,
         aggregation_method.clone(),
-    );
+    )
+}
 
+fn evaluate_stage(
+    x: ArrayView2<f64>,
+    y: ArrayView1<f64>,
+    sample_weight: Option<ArrayView1<f64>>,
+    tgf: &StagePredictor,
+) -> FitResult {
     let preds = tgf.predict(x);
     log::debug!("Combined preds mean: {:?}", preds.mean());
 
@@ -321,15 +366,9 @@ fn combine_fitted_grids(
         tgf.primary_grid_tensor.lambda_minus
     );
 
-    use crate::logging::{log_grid_error_combined, GridErrorVariant};
-    log_grid_error_combined(err, GridErrorVariant::Train);
-
-    (
-        FitResult {
-            err,
-            residuals: residuals.to_owned(),
-            y_hat: preds,
-        },
-        tgf,
-    )
+    FitResult {
+        err,
+        residuals: residuals.to_owned(),
+        y_hat: preds,
+    }
 }

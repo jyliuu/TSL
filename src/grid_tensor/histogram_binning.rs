@@ -211,7 +211,7 @@ pub(crate) fn apply_histogram_binning_mask_with_input<'a>(
     }
 
     state.precomputed_statistics.bin_ranks = match prepared {
-        Some(prepared) => prepared.bin_ranks.clone(),
+        Some(prepared) => prepared.bin_ranks().to_vec(),
         None => rank_ordered_bin_streams(
             &state.precomputed_statistics.sorted_indices,
             &state.precomputed_statistics.bin_indices,

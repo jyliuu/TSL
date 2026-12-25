@@ -20,7 +20,7 @@ use sampling::{
     sample_random_split_positions, sample_top_k_split,
 };
 
-const ACTION_SCORE_RELATIVE_TOLERANCE: f64 = 1e-12;
+pub(super) const ACTION_SCORE_RELATIVE_TOLERANCE: f64 = 1e-12;
 
 /// How split positions are proposed (sampled at random, the best one, or one of the top k),
 /// and the thresholds every structural action must clear.

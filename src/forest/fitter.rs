@@ -7,29 +7,12 @@ use ndarray::prelude::*;
 use rand::{rngs::StdRng, SeedableRng};
 
 use super::{params::TSLBoostedParams, TSL};
-use crate::stage_predictor::fit_ensemble_with_input;
-use nalgebra::{DMatrix, DVector};
+use crate::stage_predictor::fit_stage;
 
+mod least_squares;
 mod nonnegative;
 
 type Logger = Option<std::rc::Rc<std::cell::RefCell<Box<dyn crate::logging::EvoLogger>>>>;
-
-/// Minimum-norm least-squares solution of `x w ≈ y` via SVD.
-///
-/// Singular values at or below `σ_max · max(n, k) · ε` are treated as zero, so a
-/// rank-deficient design — which arises once stages contribute near-collinear
-/// `f₊`/`−f₋` columns — yields the pseudo-inverse solution instead of diverging.
-/// Returns `None` only when the SVD lacks the factors needed to back-substitute.
-fn solve_least_squares(x: ArrayView2<f64>, y: ArrayView1<f64>) -> Option<Array1<f64>> {
-    let (n, k) = (x.nrows(), x.ncols());
-    let a = DMatrix::from_row_iterator(n, k, x.iter().copied());
-    let b = DVector::from_iterator(n, y.iter().copied());
-    let svd = a.svd(true, true);
-    let sigma_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    let cutoff = sigma_max * (n.max(k) as f64) * f64::EPSILON;
-    let w = svd.solve(&b, cutoff).ok()?;
-    Some(Array1::from_iter(w.iter().copied()))
-}
 
 /// Rows of `x` and `y` scaled by `√s`, so least squares on them minimises `Σᵢ sᵢ rᵢ²`.
 fn scale_rows_by_root_weight(
@@ -193,11 +176,9 @@ where
     );
 
     let mut sp_params = hyperparameters.sp_params.clone();
-    let prepared_input = (reuse_input
-        && hyperparameters.epochs > 1
-        && sp_params.n_trees > 1
-        && !logging::is_logging_enabled())
-    .then(|| {
+    let sampled = crate::grid_tensor::sampled_fit::supports(&sp_params.tg_params);
+    let shared = reuse_input && hyperparameters.epochs > 1 && sp_params.n_trees > 1;
+    let prepared_input = ((sampled || shared) && !logging::is_logging_enabled()).then(|| {
         crate::grid_tensor::prepared_input::PreparedInput::new(x, sp_params.tg_params.max_bins)
     });
 
@@ -210,6 +191,12 @@ where
     let n_components_per_epoch = 2; // f+ and -f- columns per epoch
     let mut predictions_matrix =
         Array2::<f64>::zeros((n_samples, hyperparameters.epochs * n_components_per_epoch));
+    let mut system = least_squares::GrowingLeastSquares::new(
+        y,
+        sample_weight
+            .as_ref()
+            .map(|sample_weight| sample_weight.view()),
+    );
 
     for i in 0..hyperparameters.epochs {
         logging::with_epoch(i, || {
@@ -223,7 +210,7 @@ where
             // Single-family fitting (split_residuals removed - replaced by two-tensor f+ and -f- columns)
             {
                 // Original single-family fitting logic
-                let (_fit_result, mut stage_predictor) = fit_ensemble_with_input(
+                let mut stage_predictor = fit_stage(
                     x.view(),
                     y_new.view(),
                     sample_weight
@@ -241,10 +228,11 @@ where
                 // Extract UNSCALED f+ and f- predictions from combined grid
                 // CRITICAL: Extract directly from two-tensor fields, do NOT apply any scaling
                 // The grid's scaling field is ignored - we only use scaling_plus/scaling_minus from OLS
-                let (f_plus, f_minus) = extract_two_tensor_predictions_unscaled(
-                    &stage_predictor.primary_grid_tensor,
-                    x,
-                );
+                let primary = &stage_predictor.primary_grid_tensor;
+                let (f_plus, f_minus) = match &prepared_input {
+                    Some(prepared) if sampled => prepared.binned_columns().branches(primary),
+                    _ => extract_two_tensor_predictions_unscaled(primary, x),
+                };
 
                 // Store for logging
                 let f_plus_opt: Option<ndarray::Array1<f64>> = Some(f_plus.clone());
@@ -277,13 +265,13 @@ where
                 let x_mat = predictions_matrix.slice(s![.., 0..k]);
 
                 // Refit every branch coefficient against the original target.
-                let scaled = sample_weight
-                    .map(|sample_weight| scale_rows_by_root_weight(x_mat, y, sample_weight));
-                let (design, target) = match &scaled {
-                    Some((design, target)) => (design.view(), target.view()),
-                    None => (x_mat.view(), y.view()),
-                };
                 let weights = if hyperparameters.nonnegative_scaling {
+                    let scaled = sample_weight
+                        .map(|sample_weight| scale_rows_by_root_weight(x_mat, y, sample_weight));
+                    let (design, target) = match &scaled {
+                        Some((design, target)) => (design.view(), target.view()),
+                        None => (x_mat.view(), y.view()),
+                    };
                     let mut prior = Array1::zeros(k);
                     for (j, stage) in stage_predictors.iter().enumerate() {
                         prior[2 * j] = stage.scaling_plus.unwrap_or(0.0);
@@ -291,7 +279,9 @@ where
                     }
                     nonnegative::solve(design, target, prior.view())
                 } else {
-                    solve_least_squares(design, target)
+                    system.push(f_plus.view());
+                    system.push(f_minus_neg.view());
+                    system.solve()
                 };
                 let (err, residuals) = if let Some(w) = weights {
                     log::info!("New projected weights (two-tensor mode): {:?}", w);

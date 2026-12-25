@@ -20,6 +20,7 @@ mod refresh;
 mod scores;
 mod split_scores;
 
+pub(super) use gain::SplitEvaluator;
 pub use gain::{huber_weighting, l2_gain_raw, l2_update_unanchored};
 pub use prefix::{binned_prefix_stats_at, binned_prefix_stats_range, prefix_stats_range};
 
