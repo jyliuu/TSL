@@ -9,6 +9,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use super::{params::TSLBoostedParams, TSL};
 use crate::stage_predictor::fit_stage;
 
+mod joint_correction;
 mod least_squares;
 mod nonnegative;
 
@@ -198,6 +199,7 @@ where
             .map(|sample_weight| sample_weight.view()),
     );
 
+    let mut coefficients = None;
     for i in 0..hyperparameters.epochs {
         logging::with_epoch(i, || {
             log::info!("Fitting epoch {}", i);
@@ -308,8 +310,10 @@ where
                     let residuals = &y - &preds_all;
                     let err = crate::weighted_mean_squared_error(residuals.view(), sample_weight);
                     let residuals_owned = residuals.to_owned();
+                    coefficients = Some(w);
                     (err, residuals_owned)
                 } else {
+                    coefficients = None;
                     log::warn!(
                         "OLS solve failed for OrthogonalGreedy, falling back to unscaled predictions"
                     );
@@ -373,6 +377,23 @@ where
                 stage_predictors.push(stage_predictor);
             }
         });
+    }
+
+    if let (Some(correction), Some(w)) = (&hyperparameters.joint_correction, coefficients) {
+        let corrected = joint_correction::apply(
+            x,
+            y,
+            sample_weight,
+            correction,
+            hyperparameters.seed,
+            prepared_input.as_ref(),
+            w.view(),
+            predictions_matrix.view_mut(),
+            &mut stage_predictors,
+        );
+        if corrected {
+            y_new = &y - &predictions_matrix.dot(&w);
+        }
     }
 
     let err = match sample_weight {
