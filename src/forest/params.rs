@@ -151,6 +151,12 @@ impl TSLBoostedParamsBuilder {
         self
     }
 
+    /// Share of each stage's split budget over which the consensus strength falls to 0.
+    pub fn consensus_fade(mut self, consensus_fade: Option<f64>) -> Self {
+        self.sp_params_builder = self.sp_params_builder.consensus_fade(consensus_fade);
+        self
+    }
+
     pub fn consensus_interval(mut self, consensus_interval: usize) -> Self {
         self.sp_params_builder = self
             .sp_params_builder

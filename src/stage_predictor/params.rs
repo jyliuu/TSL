@@ -17,6 +17,9 @@ pub struct StagePredictorParams {
     pub consensus: f64,
     /// Maximum local action attempts between peer-reference updates.
     pub consensus_interval: usize,
+    /// Share of the split budget over which the consensus strength falls linearly to 0, after
+    /// which every grid is fitted alone; `None` keeps the strength constant.
+    pub consensus_fade: Option<f64>,
     /// Optional uniform training-row sample for the branch-consensus penalty.
     pub consensus_anchors: Option<usize>,
     /// Fit every grid of an independent bag to its own bootstrap resample of the rows.
@@ -31,6 +34,7 @@ pub struct StagePredictorParamsBuilder {
     aggregation_method: Aggregation,
     consensus: f64,
     consensus_interval: usize,
+    consensus_fade: Option<f64>,
     consensus_anchors: Option<usize>,
     bootstrap: bool,
 }
@@ -44,6 +48,7 @@ impl StagePredictorParamsBuilder {
             aggregation_method: Aggregation::Combined,
             consensus: 0.0,
             consensus_interval: 1,
+            consensus_fade: None,
             consensus_anchors: None,
             bootstrap: true,
         }
@@ -77,6 +82,17 @@ impl StagePredictorParamsBuilder {
             "consensus_interval must be at least 1"
         );
         self.consensus_interval = consensus_interval;
+        self
+    }
+
+    /// Pull the grids together only while they settle on a common solution: `ρ` falls
+    /// linearly from `consensus` to 0 over the first `fade · n_iter` splits.
+    pub fn consensus_fade(mut self, consensus_fade: Option<f64>) -> Self {
+        assert!(
+            consensus_fade.is_none_or(|fade| fade.is_finite() && fade > 0.0),
+            "consensus_fade must be positive"
+        );
+        self.consensus_fade = consensus_fade;
         self
     }
 
@@ -125,6 +141,7 @@ impl StagePredictorParamsBuilder {
             aggregation_method: self.aggregation_method,
             consensus: self.consensus,
             consensus_interval: self.consensus_interval,
+            consensus_fade: self.consensus_fade,
             consensus_anchors: self.consensus_anchors,
             bootstrap: self.bootstrap,
         }

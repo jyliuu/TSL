@@ -6,6 +6,10 @@
 //! of the positive branches on observed training rows. Factor identification also depends
 //! on feature support; branch agreement on these rows does not establish unique factors.
 //! Agreement on `f = f₊ − f₋` alone leaves common changes of the two branches unpenalized.
+//!
+//! With `consensus_fade` the pull acts on the first splits only. These decide which solution
+//! a grid approaches; the later ones are taken alone, so the grids' errors stay independent
+//! and cancel in their average.
 
 use ndarray::{Array1, ArrayView1, ArrayView2};
 use rand::{rngs::StdRng, seq::index::sample, SeedableRng};
@@ -55,6 +59,7 @@ pub(super) fn fit_consensus_bag<'a>(
         ref tg_params,
         consensus,
         consensus_interval,
+        consensus_fade,
         consensus_anchors,
         ..
     } = *params;
@@ -107,6 +112,7 @@ pub(super) fn fit_consensus_bag<'a>(
         tg_params,
         consensus,
         consensus_interval,
+        consensus_fade,
         anchors.as_ref(),
         epoch,
     );
@@ -272,6 +278,7 @@ fn fit_members<'a>(
     tg_params: &GridTensorParams,
     consensus: f64,
     consensus_interval: usize,
+    consensus_fade: Option<f64>,
     anchors: Option<&Arc<ConsensusAnchors>>,
     epoch: Option<usize>,
 ) {
@@ -291,7 +298,18 @@ fn fit_members<'a>(
     let mut total_plus = Array1::<f64>::zeros(reference_len);
     let mut total_minus = Array1::<f64>::zeros(reference_len);
     let iteration_budget = max_iterations(tg_params.n_iter);
-    for _ in 0..iteration_budget {
+    let fade_actions = consensus_fade.map(|fade| fade * tg_params.n_iter as f64);
+    for round in 0..iteration_budget {
+        let actions = round.saturating_mul(consensus_interval) as f64;
+        let consensus = fade_actions.map_or(consensus, |fade| {
+            consensus * (1.0 - actions / fade).max(0.0)
+        });
+        // Without a pull no reference has to be refreshed: every member runs to its end.
+        let consensus_interval = if consensus == 0.0 {
+            iteration_budget
+        } else {
+            consensus_interval
+        };
         if anchors.is_some()
             || !accumulate_full_row_totals(members, &mut total_plus, &mut total_minus)
         {
@@ -443,11 +461,21 @@ mod tests {
     }
 
     fn bag(x: ArrayView2<f64>, y: &Array1<f64>, consensus: f64) -> Vec<GridTensor> {
+        fading_bag(x, y, consensus, None)
+    }
+
+    fn fading_bag(
+        x: ArrayView2<f64>,
+        y: &Array1<f64>,
+        consensus: f64,
+        fade: Option<f64>,
+    ) -> Vec<GridTensor> {
         let params = StagePredictorParamsBuilder::new()
             .n_trees(12)
             .n_iter(15)
             .max_bins(Some(32))
             .consensus(consensus)
+            .consensus_fade(fade)
             .build();
         let mut rng = StdRng::seed_from_u64(3);
         fit_grid_bag(x, y.view(), &params, &mut rng)
@@ -660,6 +688,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fading_consensus_lies_between_a_constant_one_and_none() {
+        let (x, y) = data();
+        let disagreement = |consensus, fade| {
+            branch_disagreement(&fading_bag(x.view(), &y, consensus, fade), x.view())
+        };
+        let constant = disagreement(0.3, None);
+        let fading = disagreement(0.3, Some(0.4));
+        let independent = disagreement(0.0, None);
+        assert!(
+            constant < fading && fading < independent,
+            "constant {constant}, fading {fading}, independent {independent}"
+        );
+    }
+
+    #[test]
     fn consensus_bags_are_reproducible() {
         let (x, y) = data();
         let first = bag(x.view(), &y, 0.3);
@@ -731,7 +774,7 @@ mod tests {
                         let mut members: Vec<_> = (0..4)
                             .map(|tree_id| member(tree_id, initial.clone()))
                             .collect();
-                        fit_members(&mut members, &params, 0.3, interval, anchors, None);
+                        fit_members(&mut members, &params, 0.3, interval, None, anchors, None);
                         for member in &members {
                             assert_member_invariants(member, &params);
                             reached_attempt_cap |=
@@ -805,7 +848,7 @@ mod tests {
         for interval in [1, 2, usize::MAX] {
             let mut members =
                 constant_members(x.view(), y.view(), &params, &[(3.0, 2.0), (4.0, 1.0)]);
-            fit_members(&mut members, &params, 1.0, interval, None, None);
+            fit_members(&mut members, &params, 1.0, interval, None, None, None);
             for member in &members {
                 let fineness = member.state.as_ref().unwrap().loop_state.fineness;
                 assert!(fineness > 0, "member {} must advance", member.tree_id);
@@ -822,7 +865,7 @@ mod tests {
         for interval in [1, 3, usize::MAX] {
             let mut members =
                 constant_members(x.view(), y.view(), &params, &[(2.0, 2.0), (2.0, 2.0)]);
-            fit_members(&mut members, &params, 1.0, interval, None, None);
+            fit_members(&mut members, &params, 1.0, interval, None, None, None);
             for member in members {
                 assert_eq!(member.next_iteration, 1);
                 let state = member.state.unwrap();
@@ -844,7 +887,7 @@ mod tests {
             state.loop_state.fineness = params.n_iter;
             state.iteration = 7;
         }
-        fit_members(&mut members, &params, 1.0, 1, None, None);
+        fit_members(&mut members, &params, 1.0, 1, None, None, None);
         for (member, (plus, minus)) in members.into_iter().zip([(3.0, 2.0), (4.0, 1.0)]) {
             let state = member.state.unwrap();
             assert_eq!(state.iteration, 7);
@@ -863,6 +906,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "consensus_interval must be positive")]
     fn consensus_interval_must_be_positive() {
-        fit_members(&mut [], &GridTensorParams::default(), 0.3, 0, None, None);
+        fit_members(
+            &mut [],
+            &GridTensorParams::default(),
+            0.3,
+            0,
+            None,
+            None,
+            None,
+        );
     }
 }
