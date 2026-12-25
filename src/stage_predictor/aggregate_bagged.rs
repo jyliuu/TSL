@@ -59,6 +59,23 @@ pub fn aggregate_bagged_two_tensor(
     points: ArrayView2<f64>,
     trim_percentage: f64,
 ) -> GridTensor {
+    aggregate_bagged_with_counts(grids, trim_percentage, |axis, splits| {
+        let mut counts = vec![0; splits.len() + 1];
+        // Union splits are sorted; a row on a split falls in the bin to its right.
+        for &value in points.column(axis).iter() {
+            counts[splits.partition_point(|&split| split <= value)] += 1;
+        }
+        counts
+    })
+}
+
+/// Aggregate the bags, where `observation_counts(axis, splits)` counts the training rows in
+/// each bin of the ascending `splits`.
+pub(super) fn aggregate_bagged_with_counts(
+    grids: &[GridTensor],
+    trim_percentage: f64,
+    observation_counts: impl Fn(usize, &[f64]) -> Vec<usize>,
+) -> GridTensor {
     if grids.is_empty() {
         panic!("Cannot aggregate empty grid list");
     }
@@ -71,15 +88,7 @@ pub fn aggregate_bagged_two_tensor(
     // Step 1: align every bag to the union grid and count the rows in each union bin.
     let mut aligned_grids = refine_grids_to_union_two_tensor(grids);
     let union_observation_counts: Vec<Vec<usize>> = (0..aligned_grids[0].intervals.len())
-        .map(|axis| {
-            let splits = &aligned_grids[0].splits[axis];
-            let mut counts = vec![0; aligned_grids[0].intervals[axis].len()];
-            // Union splits are sorted; a row on a split falls in the bin to its right.
-            for &value in points.column(axis).iter() {
-                counts[splits.partition_point(|&split| split <= value)] += 1;
-            }
-            counts
-        })
+        .map(|axis| observation_counts(axis, &aligned_grids[0].splits[axis]))
         .collect();
 
     // Step 2: per-bag gauge fixing.

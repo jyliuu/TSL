@@ -159,7 +159,11 @@ fn side_multipliers(
 }
 
 /// Parameters `(b·v_b, d + Δd)` clamped to the grid's backbone and tilt bounds.
-fn scaled_parameters(backbone: f64, tilt: f64, (v_b, delta_d): (f64, f64)) -> (f64, f64) {
+pub(super) fn scaled_parameters(
+    backbone: f64,
+    tilt: f64,
+    (v_b, delta_d): (f64, f64),
+) -> (f64, f64) {
     (
         (backbone * v_b).clamp(MIN_BACKBONE, MAX_BACKBONE),
         (tilt + delta_d).clamp(-MAX_TILT, MAX_TILT),

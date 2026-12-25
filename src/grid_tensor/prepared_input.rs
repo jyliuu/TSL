@@ -1,6 +1,12 @@
-use ndarray::ArrayView2;
+use std::sync::{Arc, OnceLock};
 
-use super::{histogram_binning::quantile_bin_edge_positions, state::BinEdges};
+use ndarray::ArrayView2;
+#[cfg(feature = "use-rayon")]
+use rayon::prelude::*;
+
+use super::{
+    histogram_binning::quantile_bin_edge_positions, sampled_fit::BinnedColumns, state::BinEdges,
+};
 
 /// Input-dependent ordering and candidate boundaries shared across boosting stages.
 pub(crate) struct PreparedInput<'a> {
@@ -9,8 +15,9 @@ pub(crate) struct PreparedInput<'a> {
     pub(crate) sorted_indices: Vec<Vec<usize>>,
     pub(crate) sort_order: Vec<Vec<usize>>,
     pub(crate) bin_edges: BinEdges,
-    pub(crate) bin_indices: Vec<std::sync::Arc<[u16]>>,
-    pub(crate) bin_ranks: Vec<std::sync::Arc<[u16]>>,
+    pub(crate) bin_indices: Vec<Arc<[u16]>>,
+    bin_ranks: OnceLock<Vec<Arc<[u16]>>>,
+    binned_columns: OnceLock<BinnedColumns>,
 }
 
 impl<'a> PreparedInput<'a> {
@@ -19,7 +26,7 @@ impl<'a> PreparedInput<'a> {
         let mut sort_order = Vec::with_capacity(x.ncols());
         let mut bin_edges = Vec::with_capacity(x.ncols());
         let mut bin_indices = Vec::with_capacity(x.ncols());
-        for col in 0..x.ncols() {
+        let prepare = |col: usize| {
             let (indices, ranks) = sort_column(x, col);
             let edges = if let Some(bins) = max_bins.filter(|&bins| bins >= 2) {
                 let values: Vec<_> = x.column(col).iter().copied().collect();
@@ -27,16 +34,19 @@ impl<'a> PreparedInput<'a> {
             } else {
                 vec![]
             };
-            bin_indices.push(super::histogram_binning::row_bin_indices(&indices, &edges));
+            let bins = super::histogram_binning::row_bin_indices(&indices, &edges);
+            (indices, ranks, edges, bins)
+        };
+        #[cfg(feature = "use-rayon")]
+        let columns: Vec<_> = (0..x.ncols()).into_par_iter().map(prepare).collect();
+        #[cfg(not(feature = "use-rayon"))]
+        let columns: Vec<_> = (0..x.ncols()).map(prepare).collect();
+        for (indices, ranks, edges, bins) in columns {
             sorted_indices.push(indices);
             sort_order.push(ranks);
             bin_edges.push(edges);
+            bin_indices.push(bins);
         }
-        let bin_ranks = super::histogram_binning::rank_ordered_bin_streams(
-            &sorted_indices,
-            &bin_indices,
-            x.nrows(),
-        );
         Self {
             x,
             max_bins,
@@ -44,8 +54,32 @@ impl<'a> PreparedInput<'a> {
             sort_order,
             bin_edges,
             bin_indices,
-            bin_ranks,
+            bin_ranks: OnceLock::new(),
+            binned_columns: OnceLock::new(),
         }
+    }
+
+    /// Every feature's bins in each column's sorted-row order, built on first use.
+    pub(crate) fn bin_ranks(&self) -> &[Arc<[u16]>] {
+        self.bin_ranks.get_or_init(|| {
+            super::histogram_binning::rank_ordered_bin_streams(
+                &self.sorted_indices,
+                &self.bin_indices,
+                self.x.nrows(),
+            )
+        })
+    }
+
+    /// Candidate boundaries and row bins of every column, built on first use.
+    pub(crate) fn binned_columns(&self) -> &BinnedColumns {
+        self.binned_columns.get_or_init(|| {
+            BinnedColumns::new(
+                self.x,
+                &self.sorted_indices,
+                &self.bin_edges,
+                &self.bin_indices,
+            )
+        })
     }
 
     pub(crate) fn assert_matches(&self, x: ArrayView2<f64>, max_bins: Option<u16>) {
@@ -65,7 +99,8 @@ impl<'a> PreparedInput<'a> {
 /// If the column holds a NaN.
 pub(crate) fn sort_column(x: ArrayView2<f64>, col: usize) -> (Vec<usize>, Vec<usize>) {
     let mut indices: Vec<_> = (0..x.nrows()).collect();
-    indices.sort_by(|&a, &b| x[[a, col]].partial_cmp(&x[[b, col]]).unwrap());
+    let values: Vec<f64> = x.column(col).iter().copied().collect();
+    indices.sort_by(|&a, &b| values[a].partial_cmp(&values[b]).unwrap());
     let mut ranks = vec![0; x.nrows()];
     for (rank, &row) in indices.iter().enumerate() {
         ranks[row] = rank;
