@@ -17,6 +17,48 @@ pub struct TSLBoostedParams {
     pub visualdb_path: Option<String>,
     /// Constrain the coefficients of the positive and negative branch columns to be nonnegative.
     pub nonnegative_scaling: bool,
+    /// Correct the curves of all stages jointly after the last stage; `None` keeps the
+    /// stages as fitted. Per-stage logs and test errors describe the stages before it.
+    pub joint_correction: Option<JointCorrectionParams>,
+}
+
+/// Settings of the joint correction of all stages' curves.
+///
+/// Cross-validation on the training rows picks a penalty and a number of sweeps from the
+/// candidates, or keeps the fitted stages when no candidate lowers its squared error.
+#[derive(Debug, Clone, Serialize)]
+pub struct JointCorrectionParams {
+    /// Quantile bins per feature on which each branch gets one multiplier, 2 to 256.
+    pub bins: usize,
+    /// Candidate ridge penalties on the multipliers' distance from one, in units of the
+    /// target's variance.
+    pub penalties: Vec<f64>,
+    /// Largest number of sweeps over the features.
+    pub max_sweeps: usize,
+    /// Cross-validation folds, at least 2.
+    pub folds: usize,
+}
+
+impl Default for JointCorrectionParams {
+    fn default() -> Self {
+        Self {
+            bins: 10,
+            penalties: vec![0.1, 0.01],
+            max_sweeps: 10,
+            folds: 3,
+        }
+    }
+}
+
+impl JointCorrectionParams {
+    fn assert_valid(&self) {
+        assert!((2..=256).contains(&self.bins), "bins must be in 2..=256");
+        assert!(self.folds >= 2, "folds must be at least 2");
+        assert!(
+            self.penalties.iter().all(|p| p.is_finite() && *p > 0.0),
+            "penalties must be finite and positive"
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -28,6 +70,7 @@ pub struct TSLBoostedParamsBuilder {
     log_level: String,
     visualdb_path: Option<String>,
     nonnegative_scaling: bool,
+    joint_correction: Option<JointCorrectionParams>,
 }
 
 impl TSLBoostedParamsBuilder {
@@ -40,6 +83,7 @@ impl TSLBoostedParamsBuilder {
             log_level: "info".to_string(),
             visualdb_path: None,
             nonnegative_scaling: false,
+            joint_correction: None,
         }
     }
 
@@ -119,6 +163,18 @@ impl TSLBoostedParamsBuilder {
         self
     }
 
+    /// Correct the curves of all stages jointly after the last stage.
+    ///
+    /// # Panics
+    /// If a setting is outside its documented range.
+    pub fn joint_correction(mut self, joint_correction: Option<JointCorrectionParams>) -> Self {
+        if let Some(params) = &joint_correction {
+            params.assert_valid();
+        }
+        self.joint_correction = joint_correction;
+        self
+    }
+
     pub fn consensus_anchors(mut self, consensus_anchors: Option<usize>) -> Self {
         self.sp_params_builder = self.sp_params_builder.consensus_anchors(consensus_anchors);
         self
@@ -143,6 +199,7 @@ impl TSLBoostedParamsBuilder {
             log_level: self.log_level,
             visualdb_path: self.visualdb_path,
             nonnegative_scaling: self.nonnegative_scaling,
+            joint_correction: self.joint_correction,
         }
     }
 }
