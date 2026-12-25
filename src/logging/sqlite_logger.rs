@@ -745,6 +745,7 @@ impl EvoLogger for SqliteBufferedLogger {
         tx.commit()?;
         self.split_events.clear();
         self.combined_grids.clear();
+        self.epoch_scalings.clear();
         self.component_states.clear();
         self.f_component_stats.clear();
         self.grid_errors.clear();
