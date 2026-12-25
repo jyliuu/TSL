@@ -99,7 +99,11 @@ pub(crate) fn fitting_reducer_with_candidate_refresh<'a>(
     state.require_current_statistics();
     // Untouched intervals retain scores computed before prefix-tail shifts, so an eager
     // action materializes pending scores before it permits another local proposal.
-    if candidate_refresh == CandidateRefresh::Eager && state.split_scores_stale {
+    // Sampled scoring evaluates each drawn position when it is proposed and needs none.
+    if candidate_refresh == CandidateRefresh::Eager
+        && state.split_scores_stale
+        && !state.sampled_split_scoring
+    {
         refinement_strategy.refresh_all_split_scores(&mut state);
     }
 
